@@ -358,7 +358,7 @@ const setupMessageHandler = (state, dom, scrollManager, renderer, searchManager,
         state.totalLines = 0;
         state.matchedLines = 0;
         state.maxLineNumber = 0;
-        scrollManager.setVirtualScrollTop(0);
+        if (!message.preservePosition) { scrollManager.setVirtualScrollTop(0); }
         searchManager.match = null;
         renderer.scheduleRender();
         uiHandlers.setStatus('Loading...');
