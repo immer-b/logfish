@@ -42,7 +42,10 @@ export class LogFishProvider implements vscode.CustomReadonlyEditorProvider<LogF
 
     webview.html = getWebviewHtml(webview, this.context.extensionUri);
 
-    const model = new IndexedFileModel(document.uri);
+    let model = new IndexedFileModel(document.uri);
+    let disposed = false;
+    let viewerReady = false;
+    let refreshTimer: ReturnType<typeof setTimeout> | undefined;
     const settings0 = this.getSettings(document.uri);
     let currentFilter = this.filterPersistence.readFilterState(settings0);
     let currentExcludeFilter = this.filterPersistence.readExcludeFilterState(settings0);
@@ -50,7 +53,6 @@ export class LogFishProvider implements vscode.CustomReadonlyEditorProvider<LogF
     let currentCaseSensitiveExclude = false;
     let modelVersion = 0;
     let latestRangeSerial = 0;
-    let filterChangedDuringIndex = false;
     let currentProfiles: HighlightRuleProfile[] = [];
     let currentProfileName: string | null = null;
 
@@ -58,38 +60,44 @@ export class LogFishProvider implements vscode.CustomReadonlyEditorProvider<LogF
       filterText: string,
       excludeText: string,
       caseSensitive: boolean,
-      caseSensitiveExclude: boolean
+      caseSensitiveExclude: boolean,
+      preservePosition = false
     ) => {
+      if (disposed) { return; }
       modelVersion += 1;
       const version = modelVersion;
       latestRangeSerial = 0;
       model.cancelActiveFilter();
-      webview.postMessage({ type: 'reset', version });
+      // Each load owns its index and filter state; superseded reads cannot mutate it.
+      model = new IndexedFileModel(document.uri);
+      const loadingModel = model;
+      webview.postMessage({ type: 'reset', version, preservePosition });
 
       const settings = this.getSettings(document.uri);
       const hasAnyFilter = filterText.trim().length > 0 || excludeText.trim().length > 0;
 
       try {
         const backend = hasAnyFilter ? await this.backendDetector.getFilterBackend() : 'js';
-        const stats = await model.buildFilteredModel(
+        if (disposed || version !== modelVersion) { return; }
+        const stats = await loadingModel.buildFilteredModel(
           filterText,
           excludeText,
           caseSensitive,
           caseSensitiveExclude,
           backend,
           (update) => {
-            if (version !== modelVersion) {
+            if (disposed || version !== modelVersion) {
               return;
             }
             webview.postMessage({ type: 'progress', version, progress: update });
           }
         );
-        if (version !== modelVersion) {
+        if (disposed || version !== modelVersion) {
           return;
         }
         webview.postMessage({ type: 'modelReady', version, stats });
       } catch (error) {
-        if (version !== modelVersion) {
+        if (disposed || version !== modelVersion) {
           return;
         }
         const message = error instanceof Error ? error.message : 'Filtering failed.';
@@ -101,9 +109,25 @@ export class LogFishProvider implements vscode.CustomReadonlyEditorProvider<LogF
       }
     };
 
-    webview.onDidReceiveMessage(async (message) => {
+    const watcher = vscode.workspace.createFileSystemWatcher(
+      new vscode.RelativePattern(path.dirname(document.uri.fsPath), path.basename(document.uri.fsPath))
+    );
+    const scheduleRefresh = () => {
+      if (disposed || !viewerReady) { return; }
+      if (refreshTimer) { clearTimeout(refreshTimer); }
+      refreshTimer = setTimeout(() => {
+        refreshTimer = undefined;
+        void loadModel(currentFilter, currentExcludeFilter, currentCaseSensitive, currentCaseSensitiveExclude, true);
+      }, 250);
+    };
+    watcher.onDidChange(scheduleRefresh);
+    watcher.onDidCreate(scheduleRefresh);
+    watcher.onDidDelete(scheduleRefresh);
+
+    const messageDisposable = webview.onDidReceiveMessage(async (message) => {
       switch (message.type) {
         case 'ready': {
+          viewerReady = true;
           const settings = this.getSettings(document.uri);
           const rulesResult = await this.highlightRules.loadRulesAndProfiles(document.uri, settings.highlightRules);
           currentProfiles = rulesResult.profiles;
@@ -128,12 +152,7 @@ export class LogFishProvider implements vscode.CustomReadonlyEditorProvider<LogF
             profiles: currentProfiles.map((p) => p.name),
             activeProfileName: currentProfileName
           });
-          filterChangedDuringIndex = false;
           await loadModel(currentFilter, currentExcludeFilter, currentCaseSensitive, currentCaseSensitiveExclude);
-          if (filterChangedDuringIndex) {
-            filterChangedDuringIndex = false;
-            await loadModel(currentFilter, currentExcludeFilter, currentCaseSensitive, currentCaseSensitiveExclude);
-          }
           break;
         }
         case 'filterChanged': {
@@ -148,10 +167,6 @@ export class LogFishProvider implements vscode.CustomReadonlyEditorProvider<LogF
           const settings = this.getSettings(document.uri);
           this.filterPersistence.persistFilterState(settings, currentFilter);
           this.filterPersistence.persistExcludeFilterState(settings, currentExcludeFilter);
-          if (!model.isIndexed) {
-            filterChangedDuringIndex = true;
-            break;
-          }
           await loadModel(currentFilter, currentExcludeFilter, currentCaseSensitive, currentCaseSensitiveExclude);
           break;
         }
@@ -326,6 +341,11 @@ export class LogFishProvider implements vscode.CustomReadonlyEditorProvider<LogF
     });
 
     webviewPanel.onDidDispose(() => {
+      disposed = true;
+      modelVersion += 1;
+      if (refreshTimer) { clearTimeout(refreshTimer); }
+      watcher.dispose();
+      messageDisposable.dispose();
       model.cancelActiveFilter();
       configDisposable.dispose();
     });
